@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vamr"
+version = "0.1.0"
+description = "A minimal implementation of VAMR shared-loop video reasoning and QHPO."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "VAMR Authors" }]
+dependencies = ["PyYAML>=6.0"]
+
+[project.optional-dependencies]
+train = [
+  "torch>=2.4",
+  "transformers>=4.55",
+  "peft>=0.17",
+]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+vamr-infer = "vamr.cli.infer:main"
+vamr-sft = "vamr.sft.train:main"
+vamr-qhpo = "vamr.qhpo.train:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+

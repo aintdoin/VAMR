@@ -1,0 +1,25 @@
+tasks_jsonl: ./tasks.jsonl
+output_jsonl: ./predictions.jsonl
+
+inference:
+  active_window: 5
+  max_tool_calls: 6
+  max_rounds_floor: 12
+  rounds_per_question: 4
+  opening_survey: false
+  survey_frames: 150
+  visual_frame_counts: [30, 60, 90, 150]
+  fine_grained_max_span_s: 30
+  asr_max_span_s: 90
+
+controller:
+  base_url: ${VAMR_CONTROLLER_BASE_URL}
+  api_key_env: VAMR_CONTROLLER_API_KEY
+  model: Qwen3.5-9B
+  temperature: 0.0
+  max_tokens: 4096
+
+tools:
+  base_url: ${VAMR_TOOL_BASE_URL}
+  api_key_env: VAMR_TOOL_API_KEY
+

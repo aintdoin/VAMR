@@ -1,0 +1,22 @@
+model_name_or_path: Qwen/Qwen3.5-9B
+train_jsonl: ./sft_train.jsonl
+output_dir: ./artifacts/sft
+
+max_sequence_tokens: 40960
+learning_rate: 0.000005
+epochs: 2.0
+per_device_batch_size: 1
+gradient_accumulation_steps: 32
+warmup_ratio: 0.05
+weight_decay: 0.0
+
+lora_rank: 64
+lora_alpha: 128
+lora_dropout: 0.0
+
+logging_steps: 5
+save_steps: 50
+bf16: true
+gradient_checkpointing: true
+trust_remote_code: true
+save_merged_model: true
