@@ -21,6 +21,8 @@ class InferenceConfig:
     visual_frame_counts: tuple[int, ...] = (30, 60, 90, 150)
     fine_grained_max_span_s: float = 30.0
     asr_max_span_s: float = 90.0
+    max_format_retries: int = 3
+    max_service_retries: int = 3
 
     def validate(self) -> "InferenceConfig":
         if self.active_window < 1:
@@ -33,6 +35,8 @@ class InferenceConfig:
             raise ValueError("visual_frame_counts must contain positive values")
         if self.fine_grained_max_span_s <= 0 or self.asr_max_span_s <= 0:
             raise ValueError("tool span limits must be positive")
+        if self.max_format_retries < 1 or self.max_service_retries < 1:
+            raise ValueError("retry limits must be positive")
         return self
 
     def rounds_for(self, question_count: int) -> int:
@@ -58,6 +62,7 @@ class SFTConfig:
     save_steps: int = 50
     bf16: bool = True
     gradient_checkpointing: bool = True
+    attention_implementation: str = "sdpa"
     trust_remote_code: bool = True
     save_merged_model: bool = True
 
@@ -70,6 +75,8 @@ class SFTConfig:
             raise ValueError("invalid SFT epochs or batch size")
         if self.lora_rank < 1 or self.lora_alpha < 1:
             raise ValueError("LoRA rank and alpha must be positive")
+        if self.attention_implementation not in {"eager", "sdpa", "flash_attention_2"}:
+            raise ValueError("unsupported attention implementation")
         return self
 
 
@@ -95,9 +102,14 @@ class QHPOConfig:
     lora_rank: int = 64
     lora_alpha: int = 128
     gradient_clip: float = 1.0
-    normalize_advantages: bool = True
+    normalize_advantages: bool = False
     seed: int = 42
     bf16: bool = True
+    gradient_checkpointing: bool = True
+    attention_implementation: str = "sdpa"
+    distributed_backend: str = "ddp"
+    gradient_accumulation_steps: int = 1
+    resume_from_checkpoint: str | None = None
     trust_remote_code: bool = True
 
     def validate(self) -> "QHPOConfig":
@@ -137,10 +149,31 @@ class QHPOConfig:
             raise ValueError(
                 "paper-aligned token budgets are 40960 context and 4096 response"
             )
+        if self.normalize_advantages:
+            raise ValueError("paper-aligned QHPO uses unnormalized aligned advantages")
+        if self.attention_implementation not in {"eager", "sdpa", "flash_attention_2"}:
+            raise ValueError("unsupported attention implementation")
+        if self.distributed_backend != "ddp":
+            raise ValueError("the public QHPO runtime currently requires distributed_backend=ddp")
+        if self.gradient_accumulation_steps != 1:
+            raise ValueError(
+                "paper-aligned distributed QHPO steps every minibatch and requires "
+                "gradient_accumulation_steps=1"
+            )
         return self
 
 
 ConfigT = TypeVar("ConfigT", InferenceConfig, SFTConfig, QHPOConfig)
+
+
+_PATH_KEYS = {
+    "tasks_jsonl",
+    "output_jsonl",
+    "train_jsonl",
+    "train_tasks_jsonl",
+    "output_dir",
+    "resume_from_checkpoint",
+}
 
 
 def _expand(value: Any) -> Any:
@@ -153,8 +186,25 @@ def _expand(value: Any) -> Any:
     return value
 
 
+def _resolve_paths(value: Any, *, base_dir: Path, key: str = "") -> Any:
+    if isinstance(value, dict):
+        return {
+            item_key: _resolve_paths(item, base_dir=base_dir, key=str(item_key))
+            for item_key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_resolve_paths(item, base_dir=base_dir, key=key) for item in value]
+    if not isinstance(value, str) or not value:
+        return value
+    is_local_model = key == "model_name_or_path" and value.startswith((".", "~"))
+    if key not in _PATH_KEYS and not is_local_model:
+        return value
+    path = Path(value).expanduser()
+    return str(path if path.is_absolute() else (base_dir / path).resolve())
+
+
 def read_mapping(path: str | Path) -> dict[str, Any]:
-    path = Path(path)
+    path = Path(path).expanduser().resolve()
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".json":
         value = json.loads(text)
@@ -166,7 +216,7 @@ def read_mapping(path: str | Path) -> dict[str, Any]:
         value = yaml.safe_load(text)
     if not isinstance(value, dict):
         raise ValueError(f"configuration must be a mapping: {path}")
-    return _expand(value)
+    return _resolve_paths(_expand(value), base_dir=path.parent)
 
 
 def config_from_mapping(cls: type[ConfigT], value: Mapping[str, Any]) -> ConfigT:

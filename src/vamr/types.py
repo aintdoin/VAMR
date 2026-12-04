@@ -155,6 +155,7 @@ class PolicyDecision:
     prompt_ids: tuple[int, ...] = ()
     response_ids: tuple[int, ...] = ()
     old_logprobs: tuple[float, ...] = ()
+    format_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -163,8 +164,13 @@ class ToolObservation:
     story: str = ""
     per_question: Mapping[str, str] = field(default_factory=dict)
     transcript: str = ""
+    processed_frames: int = 0
     error: str = ""
     duplicate: bool = False
+
+    def __post_init__(self) -> None:
+        if self.processed_frames < 0:
+            raise ValueError("processed_frames must be non-negative")
 
     @property
     def successful(self) -> bool:
@@ -176,6 +182,7 @@ class ToolObservation:
             "story": self.story,
             "per_question": dict(self.per_question),
             "transcript": self.transcript,
+            "processed_frames": self.processed_frames,
             "error": self.error,
             "duplicate": self.duplicate,
             "successful": self.successful,
@@ -192,6 +199,17 @@ class RoundTrace:
     observations: tuple[ToolObservation, ...]
     served_qids: tuple[str, ...]
     violations: tuple[str, ...] = ()
+    valid_round: bool = True
+    format_retry: bool = False
+    service_retry: bool = False
+
+    @property
+    def counts_toward_rounds(self) -> bool:
+        return self.valid_round
+
+    @property
+    def has_service_failure(self) -> bool:
+        return any(not observation.successful for observation in self.observations)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -199,11 +217,16 @@ class RoundTrace:
             "active_qids": list(self.active_qids),
             "action": self.decision.action.to_dict(),
             "raw_response": self.decision.raw_response,
+            "format_error": self.decision.format_error,
             "accepted_answers": dict(self.accepted_answers),
             "executed_calls": [call.to_dict() for call in self.executed_calls],
             "observations": [item.to_dict() for item in self.observations],
             "served_qids": list(self.served_qids),
             "violations": list(self.violations),
+            "counts_toward_rounds": self.counts_toward_rounds,
+            "has_service_failure": self.has_service_failure,
+            "format_retry": self.format_retry,
+            "service_retry": self.service_retry,
         }
 
 
@@ -215,6 +238,18 @@ class EpisodeResult:
     traces: tuple[RoundTrace, ...]
     opening_survey_used: bool = False
     visual_frames: int = 0
+
+    @property
+    def reasoning_rounds(self) -> int:
+        return sum(trace.counts_toward_rounds for trace in self.traces)
+
+    @property
+    def format_retries(self) -> int:
+        return sum(trace.format_retry for trace in self.traces)
+
+    @property
+    def service_retries(self) -> int:
+        return sum(trace.service_retry for trace in self.traces)
 
     def rewards(self, questions: Sequence[Question]) -> dict[str, float]:
         return {
@@ -232,6 +267,11 @@ class EpisodeResult:
             "unresolved_qids": list(self.unresolved_qids),
             "opening_survey_used": self.opening_survey_used,
             "visual_frames": self.visual_frames,
-            "rounds": len(self.traces),
+            "rounds": self.reasoning_rounds,
+            "valid_rounds": self.reasoning_rounds,
+            "policy_attempts": len(self.traces),
+            "format_retries": self.format_retries,
+            "service_retries": self.service_retries,
+            "excluded_round_attempts": self.format_retries + self.service_retries,
             "traces": [trace.to_dict() for trace in self.traces],
         }

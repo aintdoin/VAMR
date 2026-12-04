@@ -66,6 +66,7 @@ def run(config: SFTConfig) -> Path:
         config.model_name_or_path,
         trust_remote_code=config.trust_remote_code,
         torch_dtype=dtype,
+        attn_implementation=config.attention_implementation,
     )
     model.config.use_cache = False
     if config.gradient_checkpointing:

@@ -7,6 +7,7 @@ from vamr.qhpo.core import (
     aggregate_round_advantages,
     build_critic_examples,
     compute_question_advantages,
+    has_tool_failure,
 )
 from vamr.types import (
     EpisodeResult,
@@ -15,6 +16,9 @@ from vamr.types import (
     Question,
     RoundTrace,
     Task,
+    ToolCall,
+    ToolName,
+    ToolObservation,
 )
 
 
@@ -75,7 +79,69 @@ def test_paper_qhpo_defaults_are_frozen() -> None:
     assert config.ppo_epochs == 3
     assert config.actor_learning_rate == pytest.approx(1e-6)
     assert config.max_sequence_tokens == 40960
+    assert config.normalize_advantages is False
     with pytest.raises(ValueError):
         QHPOConfig("model", "tasks.jsonl", "out", ppo_epochs=4).validate()
     with pytest.raises(ValueError):
         QHPOConfig("model", "tasks.jsonl", "out", gae_lambda=0.9).validate()
+    with pytest.raises(ValueError):
+        QHPOConfig(
+            "model", "tasks.jsonl", "out", normalize_advantages=True,
+        ).validate()
+
+
+def test_duplicate_tool_observation_excludes_qhpo_trajectory() -> None:
+    task, result = fixture()
+    call = ToolCall(ToolName.ASR, 0, 5)
+    trace = result.traces[0]
+    failed = RoundTrace(
+        trace.round_index,
+        trace.active_qids,
+        trace.decision,
+        trace.accepted_answers,
+        (call,),
+        (ToolObservation(call=call, duplicate=True),),
+        (),
+    )
+    assert has_tool_failure(EpisodeResult("v", {}, ("q",), (failed,)))
+
+
+def test_qhpo_runtime_defaults_enable_memory_saving() -> None:
+    config = QHPOConfig("model", "tasks.jsonl", "out").validate()
+    assert config.gradient_checkpointing
+    assert config.attention_implementation == "sdpa"
+    assert config.distributed_backend == "ddp"
+    assert config.gradient_accumulation_steps == 1
+    assert config.resume_from_checkpoint is None
+    with pytest.raises(ValueError):
+        QHPOConfig(
+            "model", "tasks.jsonl", "out", gradient_accumulation_steps=2,
+        ).validate()
+
+
+def test_format_retries_do_not_enter_qhpo_credit_sequences() -> None:
+    task, result = fixture()
+    retry = RoundTrace(
+        0,
+        ("q",),
+        PolicyDecision(
+            PolicyAction(), "bad", (9,), (10,), (-0.1,), format_error="invalid",
+        ),
+        {},
+        (),
+        (),
+        (),
+        valid_round=False,
+        format_retry=True,
+    )
+    retried = EpisodeResult(
+        result.video_id,
+        result.final_answers,
+        result.unresolved_qids,
+        (retry, *result.traces),
+    )
+    examples = build_critic_examples(task, retried)
+    assert [example.prompt_ids for example in examples] == [(1,), (4,)]
+    values = {("v", 0, "q"): 0.2, ("v", 1, "q"): 0.6}
+    advantages = compute_question_advantages(task, retried, values)
+    assert advantages[("v", 0, "q")] == pytest.approx(0.78)

@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import io
+import json
+import urllib.error
+
+import pytest
+
 from vamr.config import InferenceConfig
+from vamr.inference import adapters
+from vamr.inference.adapters import HTTPToolExecutor
 from vamr.inference.engine import VAMRAgent
 from vamr.inference.memory import LayeredMemory
 from vamr.inference.protocol import ActionProtocol, parse_policy_response
+from vamr.io import episode_row
 from vamr.testing import DeterministicTools, ScriptedPolicy
 from vamr.types import PolicyAction, Question, Task, ToolCall, ToolName, ToolObservation
 
@@ -165,3 +174,213 @@ def test_parser_keeps_valid_components_when_one_tool_is_malformed() -> None:
     assert action.reasoning == "<think>reason</think>"
     assert action.answers == (("q0", "A"),)
     assert len(action.tool_calls) == 1 and action.tool_calls[0].tool == ToolName.ASR
+
+
+def test_visual_frames_come_from_tool_observations() -> None:
+    config = InferenceConfig(
+        active_window=1, max_rounds_floor=3, rounds_per_question=1,
+    )
+    actions = [
+        PolicyAction(tool_calls=(ToolCall(
+            ToolName.QA_INSPECTOR, 0, 30, ("q0",), 30,
+        ),)),
+        PolicyAction(tool_calls=(ToolCall(
+            ToolName.FINE_GRAINED_QA, 10, 20, ("q0",),
+        ),)),
+        PolicyAction(answers=(("q0", "A"),)),
+    ]
+    result = VAMRAgent(
+        ScriptedPolicy(actions), DeterministicTools(), config,
+    ).run(task(1))
+    assert result.visual_frames == 46
+
+
+@pytest.mark.parametrize(
+    ("call", "observation", "message"),
+    [
+        (
+            ToolCall(ToolName.QA_INSPECTOR, 0, 30, ("q0",), 30),
+            ToolObservation(
+                ToolCall(ToolName.QA_INSPECTOR, 0, 30, ("q0",), 30),
+                processed_frames=30,
+            ),
+            "missing=['q0']",
+        ),
+        (
+            ToolCall(ToolName.QA_INSPECTOR, 0, 30, ("q0",), 30),
+            ToolObservation(
+                ToolCall(ToolName.QA_INSPECTOR, 0, 30, ("q0",), 30),
+                story="content", per_question={"q1": "foreign"},
+                processed_frames=30,
+            ),
+            "unexpected=['q1']",
+        ),
+        (
+            ToolCall(ToolName.ASR, 0, 30),
+            ToolObservation(ToolCall(ToolName.ASR, 0, 30)),
+            "empty transcript",
+        ),
+    ],
+)
+def test_tool_result_validation_rejects_invalid_payloads(
+    call: ToolCall,
+    observation: ToolObservation,
+    message: str,
+) -> None:
+    validated = VAMRAgent._validated_observation(call, observation)
+    assert not validated.successful
+    assert message in validated.error
+
+
+def test_visual_result_requires_exact_nonempty_target_clues() -> None:
+    call = ToolCall(ToolName.QA_INSPECTOR, 0, 30, ("q0", "q1"), 30)
+    missing = VAMRAgent._validated_observation(call, ToolObservation(
+        call=call, story="shared", per_question={"q0": "clue"},
+        processed_frames=30,
+    ))
+    empty = VAMRAgent._validated_observation(call, ToolObservation(
+        call=call, story="shared", per_question={"q0": "clue", "q1": ""},
+        processed_frames=30,
+    ))
+    assert "missing=['q1']" in missing.error
+    assert "empty clues" in empty.error
+
+
+def test_http_tool_executor_reads_processed_frames(monkeypatch) -> None:
+    monkeypatch.setattr(adapters, "_post_json", lambda *args, **kwargs: {
+        "story": "content",
+        "per_question": {"q0": "clue"},
+        "processed_frames": 47,
+    })
+    call = ToolCall(ToolName.QA_INSPECTOR, 0, 30, ("q0",), 30)
+    result = HTTPToolExecutor(base_url="http://tools").execute(
+        task(1), call, questions(1),
+    )
+    assert result.processed_frames == 47
+
+
+def test_round_budget_uses_valid_rounds_with_bounded_retries() -> None:
+    config = InferenceConfig(
+        active_window=1, max_rounds_floor=1, rounds_per_question=1,
+        max_format_retries=2, max_service_retries=2,
+    )
+    malformed = "not an action"
+    failed_call = PolicyAction(tool_calls=(ToolCall(
+        ToolName.QA_INSPECTOR, 0, 30, ("q0",), 30,
+    ),))
+    result = VAMRAgent(
+        ScriptedPolicy([
+            malformed,
+            failed_call,
+            PolicyAction(answers=(("q0", "A"),)),
+        ]),
+        DeterministicTools(fail_tools=[ToolName.QA_INSPECTOR]),
+        config,
+    ).run(task(1))
+    row = result.to_dict()
+    assert row["policy_attempts"] == 3
+    assert row["rounds"] == 1
+    assert row["valid_rounds"] == 1
+    assert row["format_retries"] == 1
+    assert row["service_retries"] == 1
+    assert row["excluded_round_attempts"] == 2
+    assert [trace["counts_toward_rounds"] for trace in row["traces"]] == [
+        False, False, True,
+    ]
+    assert [trace["has_service_failure"] for trace in row["traces"]] == [
+        False, True, False,
+    ]
+
+
+def test_answer_round_remains_valid_when_a_sibling_tool_fails() -> None:
+    action = PolicyAction(
+        answers=(("q0", "A"),),
+        tool_calls=(ToolCall(
+            ToolName.QA_INSPECTOR, 0, 30, ("q1",), 30,
+        ),),
+    )
+    result = VAMRAgent(
+        ScriptedPolicy([action]),
+        DeterministicTools(fail_tools=[ToolName.QA_INSPECTOR]),
+        InferenceConfig(
+            active_window=2, max_rounds_floor=1, rounds_per_question=1,
+        ),
+    ).run(task(2))
+    assert result.final_answers == {"q0": "A"}
+    assert result.traces[0].counts_toward_rounds
+    assert result.service_retries == 0
+    assert result.traces[0].has_service_failure
+
+
+def test_retry_limit_stops_an_episode_without_consuming_round_budget() -> None:
+    failed = PolicyAction(tool_calls=(ToolCall(
+        ToolName.QA_INSPECTOR, 0, 30, ("q0",), 30,
+    ),))
+    result = VAMRAgent(
+        ScriptedPolicy([failed, failed, PolicyAction(answers=(("q0", "A"),))]),
+        DeterministicTools(fail_tools=[ToolName.QA_INSPECTOR]),
+        InferenceConfig(
+            active_window=1, max_rounds_floor=1, rounds_per_question=1,
+            max_service_retries=2,
+        ),
+    ).run(task(1))
+    assert result.reasoning_rounds == 0
+    assert result.service_retries == 2
+    assert len(result.traces) == 2
+
+
+def test_unlabelled_inference_has_null_accuracy_and_no_rewards() -> None:
+    question = Question("q", "Question?", ("A", "B"))
+    unlabeled = Task("v", "/v.mp4", 10, (question,))
+    result = VAMRAgent(
+        ScriptedPolicy([PolicyAction(answers=(("q", "A"),))]),
+        DeterministicTools(),
+        InferenceConfig(active_window=1, max_rounds_floor=1),
+    ).run(unlabeled)
+    row = episode_row(unlabeled, result)
+    assert row["accuracy"] is None
+    assert row["scored_questions"] == 0
+    assert row["rewards"] == {}
+
+
+def test_http_retry_uses_exponential_backoff(monkeypatch) -> None:
+    attempts = 0
+    sleeps: list[float] = []
+
+    def urlopen(_request, *, timeout):
+        nonlocal attempts
+        del timeout
+        attempts += 1
+        if attempts < 3:
+            raise urllib.error.URLError("temporary")
+        return io.BytesIO(json.dumps({"ok": True}).encode())
+
+    monkeypatch.setattr(adapters.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(adapters.time, "sleep", sleeps.append)
+    result = adapters._post_json(
+        "http://service", {}, max_retries=3,
+        retry_initial_delay_s=0.5, retry_max_delay_s=10,
+    )
+    assert result == {"ok": True}
+    assert attempts == 3
+    assert sleeps == [0.5, 1.0]
+
+
+def test_http_retry_does_not_retry_nontransient_4xx(monkeypatch) -> None:
+    attempts = 0
+
+    def urlopen(request, *, timeout):
+        nonlocal attempts
+        del timeout
+        attempts += 1
+        raise urllib.error.HTTPError(
+            request.full_url, 400, "bad request", {}, io.BytesIO(b"bad"),
+        )
+
+    monkeypatch.setattr(adapters.urllib.request, "urlopen", urlopen)
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        adapters._post_json(
+            "http://service", {}, max_retries=3,
+            retry_initial_delay_s=0, retry_max_delay_s=0,
+        )
+    assert attempts == 1

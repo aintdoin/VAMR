@@ -1,7 +1,7 @@
 qhpo:
-  model_name_or_path: ./artifacts/sft/merged_model
-  train_tasks_jsonl: ./qhpo_tasks.jsonl
-  output_dir: ./artifacts/qhpo
+  model_name_or_path: ../artifacts/sft/merged_model
+  train_tasks_jsonl: ../qhpo_tasks.jsonl
+  output_dir: ../artifacts/qhpo
 
   trajectories_per_update: 8
   minibatch_videos: 4
@@ -21,9 +21,14 @@ qhpo:
   lora_rank: 64
   lora_alpha: 128
   gradient_clip: 1.0
-  normalize_advantages: true
+  normalize_advantages: false
   seed: 42
   bf16: true
+  gradient_checkpointing: true
+  attention_implementation: sdpa
+  distributed_backend: ddp
+  gradient_accumulation_steps: 1
+  resume_from_checkpoint: null
   trust_remote_code: true
 
 inference:
@@ -36,7 +41,13 @@ inference:
   visual_frame_counts: [30, 60, 90, 150]
   fine_grained_max_span_s: 30
   asr_max_span_s: 90
+  max_format_retries: 3
+  max_service_retries: 3
 
 tools:
   base_url: ${VAMR_TOOL_BASE_URL}
   api_key_env: VAMR_TOOL_API_KEY
+  timeout_s: 900
+  max_retries: 3
+  retry_initial_delay_s: 1
+  retry_max_delay_s: 8

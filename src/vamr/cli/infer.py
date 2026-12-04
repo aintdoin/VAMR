@@ -31,10 +31,18 @@ def run(config_path: str | Path) -> Path:
         api_key=_secret(controller, "api_key"),
         temperature=float(controller.get("temperature", 0.0)),
         max_tokens=int(controller.get("max_tokens", 4096)),
+        timeout_s=float(controller.get("timeout_s", 600.0)),
+        max_retries=int(controller.get("max_retries", 3)),
+        retry_initial_delay_s=float(controller.get("retry_initial_delay_s", 1.0)),
+        retry_max_delay_s=float(controller.get("retry_max_delay_s", 8.0)),
     )
     executor = HTTPToolExecutor(
         base_url=str(tools["base_url"]),
         api_key=_secret(tools, "api_key"),
+        timeout_s=float(tools.get("timeout_s", 900.0)),
+        max_retries=int(tools.get("max_retries", 3)),
+        retry_initial_delay_s=float(tools.get("retry_initial_delay_s", 1.0)),
+        retry_max_delay_s=float(tools.get("retry_max_delay_s", 8.0)),
     )
     tasks = load_tasks(str(value["tasks_jsonl"]))
     agent = VAMRAgent(policy, executor, inference)
@@ -52,4 +60,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -50,12 +50,16 @@ class VAMRAgent:
                 frame_count=self.config.survey_frames,
             )
             observation = self.tools.execute(task, survey, ())
+            observation = self._validated_observation(survey, observation)
             memory.append(observation)
             if observation.successful:
-                visual_frames += self.config.survey_frames
+                visual_frames += observation.processed_frames
 
-        budget = self.config.rounds_for(len(task.questions))
-        for round_index in range(budget):
+        round_budget = self.config.rounds_for(len(task.questions))
+        valid_rounds = 0
+        format_retries = 0
+        service_retries = 0
+        while valid_rounds < round_budget:
             active = memory.active_qids()
             if not active:
                 break
@@ -63,15 +67,36 @@ class VAMRAgent:
             decision = self.policy.act(
                 controller_messages(state), active_qids=active,
             )
+            if decision.format_error:
+                format_retries += 1
+                traces.append(RoundTrace(
+                    round_index=valid_rounds,
+                    active_qids=tuple(active),
+                    decision=decision,
+                    accepted_answers={},
+                    executed_calls=(),
+                    observations=(),
+                    served_qids=(),
+                    valid_round=False,
+                    format_retry=True,
+                ))
+                if format_retries >= self.config.max_format_retries:
+                    break
+                continue
+
             validated = protocol.validate(decision.action, active_qids=active)
             observations = self._execute_calls(task, validated.calls)
+            has_service_failure = any(not item.successful for item in observations)
             for call, observation in zip(validated.calls, observations):
                 protocol.record_execution(call, successful=observation.successful)
                 memory.append(observation)
                 if observation.successful and call.tool != ToolName.ASR:
-                    visual_frames += int(call.frame_count or 0)
+                    visual_frames += observation.processed_frames
 
             accepted = dict(validated.answers)
+            valid_round = bool(accepted) or not has_service_failure
+            if has_service_failure and not accepted:
+                service_retries += 1
             served = set(accepted)
             for call, observation in zip(validated.calls, observations):
                 if not observation.successful:
@@ -83,7 +108,7 @@ class VAMRAgent:
 
             memory.commit_and_rotate(accepted)
             traces.append(RoundTrace(
-                round_index=round_index,
+                round_index=valid_rounds,
                 active_qids=tuple(active),
                 decision=decision,
                 accepted_answers=accepted,
@@ -91,7 +116,13 @@ class VAMRAgent:
                 observations=tuple(observations),
                 served_qids=tuple(qid for qid in active if qid in served),
                 violations=validated.violations,
+                valid_round=valid_round,
+                service_retry=not valid_round,
             ))
+            if valid_round:
+                valid_rounds += 1
+            elif service_retries >= self.config.max_service_retries:
+                break
             if not memory.unresolved_qids():
                 break
 
@@ -123,10 +154,52 @@ class VAMRAgent:
                 return ToolObservation(
                     call=call, error=f"{type(exc).__name__}: {exc}",
                 )
-            if result.call != call:
-                return ToolObservation(call=call, error="tool returned a mismatched call")
-            return result
+            return self._validated_observation(call, result)
 
         workers = min(self.config.max_tool_calls, len(calls))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             return list(executor.map(execute, calls))
+
+    @staticmethod
+    def _validated_observation(
+        call: ToolCall,
+        observation: ToolObservation,
+    ) -> ToolObservation:
+        if observation.call != call:
+            return ToolObservation(call=call, error="tool returned a mismatched call")
+        if observation.error or observation.duplicate:
+            return observation
+        if call.tool == ToolName.ASR:
+            if observation.processed_frames:
+                return ToolObservation(
+                    call=call, error="ASR must report processed_frames=0",
+                )
+            if not observation.transcript.strip():
+                return ToolObservation(call=call, error="ASR returned an empty transcript")
+            return observation
+
+        target_qids = set(call.target_qids)
+        returned_qids = set(observation.per_question)
+        if returned_qids != target_qids:
+            missing = sorted(target_qids - returned_qids)
+            unexpected = sorted(returned_qids - target_qids)
+            return ToolObservation(
+                call=call,
+                error=(
+                    "visual per_question qids must exactly match targets; "
+                    f"missing={missing}, unexpected={unexpected}"
+                ),
+            )
+        empty_qids = sorted(
+            qid for qid, value in observation.per_question.items()
+            if not str(value).strip()
+        )
+        if empty_qids:
+            return ToolObservation(
+                call=call, error=f"visual tool returned empty clues: {empty_qids}",
+            )
+        if observation.processed_frames <= 0:
+            return ToolObservation(
+                call=call, error="visual tool must report positive processed_frames",
+            )
+        return observation

@@ -39,7 +39,7 @@ def build_critic_examples(task: Task, result: EpisodeResult) -> list[CriticExamp
     rewards = terminal_rewards(task, result)
     examples: list[CriticExample] = []
     for trace in result.traces:
-        if not trace.decision.prompt_ids:
+        if not trace.valid_round or not trace.decision.prompt_ids:
             continue
         for qid in trace.active_qids:
             examples.append(CriticExample(
@@ -64,6 +64,8 @@ def compute_question_advantages(
     rewards = terminal_rewards(task, result)
     by_qid: dict[str, list[RoundTrace]] = {}
     for trace in result.traces:
+        if not trace.valid_round:
+            continue
         for qid in trace.active_qids:
             by_qid.setdefault(qid, []).append(trace)
 
@@ -113,6 +115,8 @@ def aggregate_round_advantages(
     """Average served question advantages into one scalar for the full response."""
     samples: list[ActorSample] = []
     for trace in result.traces:
+        if not trace.valid_round:
+            continue
         served_values = [
             float(question_advantages[(result.video_id, trace.round_index, qid)])
             for qid in trace.served_qids
@@ -130,9 +134,4 @@ def aggregate_round_advantages(
 
 
 def has_tool_failure(result: EpisodeResult) -> bool:
-    return any(
-        observation.error
-        for trace in result.traces
-        for observation in trace.observations
-    )
-
+    return any(trace.has_service_failure for trace in result.traces)

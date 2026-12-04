@@ -1,5 +1,5 @@
-tasks_jsonl: ./tasks.jsonl
-output_jsonl: ./predictions.jsonl
+tasks_jsonl: ../tasks.jsonl
+output_jsonl: ../predictions.jsonl
 
 inference:
   active_window: 5
@@ -11,6 +11,8 @@ inference:
   visual_frame_counts: [30, 60, 90, 150]
   fine_grained_max_span_s: 30
   asr_max_span_s: 90
+  max_format_retries: 3
+  max_service_retries: 3
 
 controller:
   base_url: ${VAMR_CONTROLLER_BASE_URL}
@@ -18,8 +20,15 @@ controller:
   model: Qwen3.5-9B
   temperature: 0.0
   max_tokens: 4096
+  timeout_s: 600
+  max_retries: 3
+  retry_initial_delay_s: 1
+  retry_max_delay_s: 8
 
 tools:
   base_url: ${VAMR_TOOL_BASE_URL}
   api_key_env: VAMR_TOOL_API_KEY
-
+  timeout_s: 900
+  max_retries: 3
+  retry_initial_delay_s: 1
+  retry_max_delay_s: 8

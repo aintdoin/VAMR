@@ -94,7 +94,8 @@ class ActionProtocol:
         return ValidatedAction(answers, tuple(accepted_calls), tuple(violations))
 
     def record_execution(self, call: ToolCall, *, successful: bool = True) -> None:
-        self._attempted.add(call.fingerprint())
+        if successful:
+            self._attempted.add(call.fingerprint())
         if successful and call.tool != ToolName.ASR:
             for qid in call.target_qids:
                 self._visual_history[qid].append((call.start_s, call.end_s))

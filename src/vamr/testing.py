@@ -30,6 +30,7 @@ class ScriptedPolicy:
     ) -> PolicyDecision:
         del messages, active_qids
         self.calls += 1
+        format_error = ""
         if not self.actions:
             action = PolicyAction(reasoning="No scripted action remains.")
             raw = '<action>{"answers":[],"tool_calls":[]}</action>'
@@ -37,11 +38,18 @@ class ScriptedPolicy:
             item = self.actions.popleft()
             if isinstance(item, str):
                 raw = item
-                action = parse_policy_response(raw)
+                try:
+                    action = parse_policy_response(raw)
+                    format_error = ""
+                except (TypeError, ValueError) as exc:
+                    action = PolicyAction(reasoning="The scripted action could not be parsed.")
+                    format_error = f"{type(exc).__name__}: {exc}"
             else:
                 action = item
                 raw = "<action>{}</action>"
-        return PolicyDecision(action=action, raw_response=raw)
+        return PolicyDecision(
+            action=action, raw_response=raw, format_error=format_error,
+        )
 
 
 class DeterministicTools:
@@ -68,5 +76,5 @@ class DeterministicTools:
                 question.qid: f"Evidence for {question.qid}."
                 for question in questions
             },
+            processed_frames=int(call.frame_count or 16),
         )
-

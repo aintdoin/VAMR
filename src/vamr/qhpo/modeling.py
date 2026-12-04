@@ -93,6 +93,13 @@ def response_logprobs(
     ).squeeze(-1)
 
 
+def sequence_logprob(logprobs: Any) -> Any:
+    """One PPO likelihood per generated joint response, as in the paper."""
+    if getattr(logprobs, "numel", lambda: 0)() == 0:
+        raise ValueError("response logprobs must be non-empty")
+    return logprobs.sum()
+
+
 def ppo_loss(
     new_logprobs: Any,
     old_logprobs: Any,
@@ -104,10 +111,11 @@ def ppo_loss(
 ) -> tuple[Any, dict[str, float]]:
     import torch
 
-    ratio = torch.exp(new_logprobs - old_logprobs)
+    log_ratio = sequence_logprob(new_logprobs) - sequence_logprob(old_logprobs)
+    ratio = torch.exp(log_ratio)
     unclipped = ratio * float(advantage)
     clipped = torch.clamp(ratio, 1.0 - clip_ratio, 1.0 + clip_ratio) * float(advantage)
-    actor = -torch.minimum(unclipped, clipped).mean()
+    actor = -torch.minimum(unclipped, clipped)
     # Non-negative sampled estimator for KL(current || frozen SFT).
     reference_ratio_log = reference_logprobs - new_logprobs
     kl = (torch.exp(reference_ratio_log) - reference_ratio_log - 1.0).mean()
@@ -115,9 +123,8 @@ def ppo_loss(
     return loss, {
         "actor_loss": float(actor.detach()),
         "kl": float(kl.detach()),
-        "ratio": float(ratio.detach().mean()),
+        "ratio": float(ratio.detach()),
         "clip_fraction": float(
-            ((ratio < 1.0 - clip_ratio) | (ratio > 1.0 + clip_ratio)).float().mean()
+            ((ratio < 1.0 - clip_ratio) | (ratio > 1.0 + clip_ratio)).float()
         ),
     }
-

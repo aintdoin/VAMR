@@ -55,10 +55,14 @@ def write_jsonl(path: str | Path, rows: Iterable[Mapping[str, Any]]) -> Path:
 
 
 def episode_row(task: Task, result: EpisodeResult) -> dict[str, Any]:
-    rewards = result.rewards(task.questions)
+    scored_questions = [question for question in task.questions if question.gold is not None]
+    rewards = result.rewards(scored_questions)
     return {
         **result.to_dict(),
         "rewards": rewards,
-        "accuracy": sum(rewards.values()) / len(task.questions),
+        "scored_questions": len(scored_questions),
+        "accuracy": (
+            sum(rewards.values()) / len(scored_questions)
+            if scored_questions else None
+        ),
     }
-

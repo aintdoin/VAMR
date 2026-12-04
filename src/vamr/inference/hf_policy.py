@@ -72,12 +72,15 @@ class HuggingFacePolicy:
         text = self.tokenizer.decode(response_ids, skip_special_tokens=True)
         try:
             action = parse_policy_response(text)
-        except (ValueError, TypeError):
+            format_error = ""
+        except (ValueError, TypeError) as exc:
             action = PolicyAction(reasoning="The generated action could not be parsed.")
+            format_error = f"{type(exc).__name__}: {exc}"
         return PolicyDecision(
             action=action,
             raw_response=text,
             prompt_ids=tuple(int(token) for token in prompt[0].tolist()),
             response_ids=tuple(response_ids),
             old_logprobs=tuple(old_logprobs),
+            format_error=format_error,
         )
