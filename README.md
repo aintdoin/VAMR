@@ -12,17 +12,12 @@
 <p align="center">
   <a href="https://arxiv.org/pdf/2610.11171">Paper</a> ·
   <a href="https://arxiv.org/abs/2610.11171">arXiv</a> ·
-  <a href="#quick-start">Quick start</a> ·
   <a href="#inference">Inference</a> ·
   <a href="#training">Training</a> ·
   <a href="#citation">Citation</a>
 </p>
 
-<p align="center">
-  <strong>One video. Many questions. One shared reasoning loop.</strong>
-</p>
-
-**VAMR** (Video Agent for Multi-Question Reasoning) lets an agent gather evidence for several questions in a single tool call. A clip showing a chef pouring tea, for example, can tell us both *what was poured* and *which cup was used*. The agent keeps a shared account of the video, tracks clues for each question, and answers each one as soon as it has enough evidence.
+**VAMR** (Video Agent for Multi-Question Reasoning) coordinates multiple questions about a video through a single tool-use trajectory. The policy can retrieve evidence for several questions in one call and submit answers at different rounds. Layered memory preserves shared video context and question-specific evidence. Question-Horizon Policy Optimization (QHPO) assigns credit to the rounds that directly serve each question.
 
 On **LVBench**, VAMR reaches **62.1% accuracy**. Compared with VideoARM, it gains **4.3 percentage points** while using **85.9% fewer reasoning rounds** and **61.4% fewer processed frames** per question.
 
@@ -48,71 +43,37 @@ Results from [Table 1 of the paper](https://arxiv.org/pdf/2610.11171#page=7) und
 
 The independent-loop baseline uses the same backbone, tools, supervision, and training budget as VAMR. On LVBench, which averages 15 questions per video, sharing the loop improves accuracy by **5.7 points** over this baseline.
 
-## How VAMR works
+## Method
 
 <p align="center">
   <img src="./figures/Figure1.png" width="100%" alt="The policy answers one question while requesting speech and visual evidence for others. Layered memory stores the observations, and a new question fills the open slot.">
 </p>
 
-1. **Keep a window of active questions.** By default, the window holds up to five questions. When an answer is accepted, the next question enters in input order.
-2. **Choose a joint action.** In one round the policy can submit answers and make up to six tool calls. A visual call can target several questions about the same interval.
-3. **Reuse the evidence.** New observations enter a temporary buffer. When the agent submits a valid answer, it consolidates the buffer into a shared story and separate clues for the remaining questions.
-4. **Learn from questions that finish at different times.** After supervised fine-tuning (SFT), Question-Horizon Policy Optimization (QHPO) estimates a value for each active question. It assigns each question’s advantage to the rounds that served it, then combines those signals to update the shared policy.
+- **Question scheduling.** The active window contains up to five questions by default. Each accepted answer frees a slot for the next question in input order.
+- **Joint actions.** A single policy response can submit answers and request up to six tool calls. Each visual call can target several questions over the same time interval.
+- **Layered memory.** The agent buffers new observations. When it accepts an answer, it consolidates the buffer into a shared video story and separate clues for unresolved questions.
+- **Policy optimization.** Supervised fine-tuning (SFT) initializes the interaction protocol. QHPO estimates a value for each active question and aggregates the aligned question-level advantages into a single policy update signal per round.
 
-## Quick start
+## Installation
 
-Use **Python 3.10–3.12**. The base installation requires only PyYAML.
+VAMR supports **Python 3.10–3.12**. The inference client requires PyYAML. Additional dependencies for [training](#training) and [testing](#code-and-tests) are listed below.
 
 ```bash
 git clone https://github.com/aintdoin/VAMR.git
 cd VAMR
-python -m venv .venv
-source .venv/bin/activate
 python -m pip install -e .
 ```
 
-### Run two questions offline
-
-Run this example in Python to see how two questions share a single visual call. The policy and tool responses are scripted. You can run the agent loop without a GPU, video file, model weights, or network service.
-
-```python
-from vamr import PolicyAction, Question, Task, ToolCall, ToolName
-from vamr.inference import VAMRAgent
-from vamr.testing import DeterministicTools, ScriptedPolicy
-
-task = Task("tea", "tea.mp4", 60.0, (
-    Question("q1", "What does the chef pour?", ("tea", "water")),
-    Question("q2", "Which cup does the chef use?", ("blue", "red")),
-))
-inspect = ToolCall(ToolName.QA_INSPECTOR, 0, 30, ("q1", "q2"), frame_count=30)
-policy = ScriptedPolicy([
-    PolicyAction(tool_calls=(inspect,)),
-    PolicyAction(answers=(("q1", "tea"), ("q2", "blue"))),
-])
-tools = DeterministicTools()
-result = VAMRAgent(policy, tools).run(task)
-
-print(result.final_answers)
-print(f"{len(tools.calls)} call, {result.reasoning_rounds} rounds, {result.visual_frames} frames")
-```
-
-```text
-{'q1': 'tea', 'q2': 'blue'}
-1 call, 2 rounds, 30 frames
-```
-
-The first round requests 30 frames for both questions. The second submits both answers. VAMR counts the 30 frames once.
-
 ## Inference
 
-For real videos, `vamr-infer` connects to an **OpenAI-compatible controller** and an **HTTP perception service**. This repository provides the agent, client adapters, and training code. You supply the two services, model weights, videos, and task files. Benchmark conversion scripts and trained checkpoints are not bundled.
+`vamr-infer` connects to an **OpenAI-compatible controller** and an **HTTP perception service**. This repository provides the agent, client adapters, and training code. You supply the two services, model weights, videos, and task files. Benchmark conversion scripts and trained checkpoints are not bundled.
 
 ### 1. Prepare the questions
 
 Save one JSON object per video in `tasks.jsonl` at the repository root. Replace the example path with a path the perception service can read.
 
 ```json
-{"video_id":"tea","video_path":"/videos/tea.mp4","duration_s":60,"questions":[{"qid":"q1","text":"What does the chef pour?","options":["tea","water"],"gold":"tea"},{"qid":"q2","text":"Which cup does the chef use?","options":["blue","red"],"gold":"blue"}]}
+{"video_id":"tea","video_path":"/videos/tea.mp4","duration_s":60,"questions":[{"qid":"q1","text":"Which liquid is poured first?","options":["tea","water"],"gold":"tea"},{"qid":"q2","text":"What color is the receiving cup?","options":["blue","red"],"gold":"blue"}]}
 ```
 
 Use unique video IDs across rows and unique question IDs within each video. Each question needs at least two distinct options. The optional `gold` value must exactly match an option.
@@ -121,7 +82,7 @@ The CLI resolves input and output file paths relative to [the YAML configuration
 
 ### 2. Connect the services and run
 
-Set `controller.model` in the configuration to the name your server exposes. The default is `Qwen3.5-9B`. The following example assumes both services are already running locally.
+Set `controller.model` in the configuration to the name your server exposes. The default is `Qwen3.5-9B`. The following configuration assumes both services are running locally.
 
 ```bash
 export VAMR_CONTROLLER_BASE_URL=http://localhost:8000/v1
@@ -155,7 +116,7 @@ Each tool receives a JSON POST with `video_id`, `video_path`, `call`, and `quest
 Both visual endpoints must return a nonempty clue for each target, with no extra IDs, and the actual positive number of processed frames.
 
 ```json
-{"story":"The chef serves a hot drink.","per_question":{"q1":"The chef pours tea.","q2":"The cup is blue."},"processed_frames":30}
+{"story":"Tea is poured into a blue cup before water is added.","per_question":{"q1":"Tea is poured first.","q2":"The cup is blue."},"processed_frames":30}
 ```
 
 For speech recognition, return a nonempty transcript and zero frames, for example `{"transcript":"Tea is ready.","processed_frames":0}`. A service can report a failure with an `error` string.
@@ -187,7 +148,7 @@ python -m pip install -e '.[train]'
 Prepare `sft_train.jsonl` with one policy turn per row. Each `messages` array ends with exactly one assistant message. Only that final response contributes to the loss. The following row illustrates the format.
 
 ```json
-{"messages":[{"role":"user","content":"Question q2 asks which cup the chef uses. Choose blue or red. The visual inspector reports a blue cup."},{"role":"assistant","content":"<action>{\"answers\":[{\"qid\":\"q2\",\"option\":\"blue\"}],\"tool_calls\":[]}</action>"}]}
+{"messages":[{"role":"user","content":"Question q2: What color is the receiving cup? Options: blue, red. Evidence: Tea is poured into a blue cup."},{"role":"assistant","content":"<action>{\"answers\":[{\"qid\":\"q2\",\"option\":\"blue\"}],\"tool_calls\":[]}</action>"}]}
 ```
 
 ```bash
